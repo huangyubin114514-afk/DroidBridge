@@ -1,8 +1,9 @@
 #!/system/bin/sh
 # Boot auto-start & keep-alive daemon for Cloudflare Tunnel + built-in cf-dns53 forwarder.
-# Reads enabled / cf_tunnel_token / cf_protocol from /data/adb/droidbridge/droidbridge/gemini-bridge.json,
-# ensures DNS53 bypass and /data/adb/modules/droidbridge/bin/cf-dns53 are running, and keeps
-# /data/adb/modules/droidbridge/bin/cloudflared running with automatic reconnect.
+# Tuned for mobile reliability, throughput, and low idle power:
+# - Dual HA connections (--ha-connections 2 default) for zero-downtime failover & 2x HTTP/2 streams
+# - Reduced metrics timer wakeups (--metrics-update-freq 60s, --management-diagnostics=false)
+# - Gentle Go GC tuning (GOGC=75 for cloudflared; GOMEMLIMIT=4MiB GOGC=50 for cf-dns53)
 
 MODDIR="/data/adb/modules/droidbridge"
 DATA_DIR="/data/adb/droidbridge/droidbridge"
@@ -111,7 +112,7 @@ ensure_dns53_watcher() {
           exe=$(readlink "/proc/$existing_pid/exe" 2>/dev/null)
           case "$exe" in
             "$DNS53_BIN")
-              sleep 10
+              sleep 15
               continue
               ;;
           esac
@@ -119,7 +120,7 @@ ensure_dns53_watcher() {
       fi
 
       START_DNS_TS=$(date +%s 2>/dev/null || echo 0)
-      "$DNS53_BIN" >>"$DNS53_LOG" 2>&1 &
+      GOMEMLIMIT=4MiB GOGC=50 "$DNS53_BIN" >>"$DNS53_LOG" 2>&1 &
       DNS_CHILD=$!
       printf '%s\n' "$DNS_CHILD" >"$DNS53_PID_FILE"
       wait "$DNS_CHILD"
@@ -153,7 +154,7 @@ ensure_dns53_watcher() {
 
 # Pure POSIX JSON extractors (no jq dependency on Android).
 # Flattening on , { } CR LF handles both minified and pretty-printed JSON and picks the first match.
-json_get_bool() {
+json_get_scalar() {
   key="$1"
   tr ',{}\015\012' '\012\012\012\012\012' < "$CFG" 2>/dev/null \
     | grep "\"$key\"[[:space:]]*:" \
@@ -197,7 +198,7 @@ while true; do
     continue
   fi
 
-  ENABLED=$(json_get_bool "enabled")
+  ENABLED=$(json_get_scalar "enabled")
   case "$ENABLED" in
     true|TRUE|1)
       ;;
@@ -220,6 +221,12 @@ while true; do
     PROTO="http2"
   fi
 
+  HA_CONNS=$(json_get_scalar "cf_ha_connections")
+  case "$HA_CONNS" in
+    1|2|3|4) ;;
+    *) HA_CONNS=2 ;;
+  esac
+
   # 1. Ensure DNS53 bypass rule is active above BOX_LOCAL/TPROXY.
   if [ -f "$DNS_BYPASS" ]; then
     sh "$DNS_BYPASS" --now >/dev/null 2>&1 || true
@@ -229,9 +236,17 @@ while true; do
   ensure_dns53_watcher
 
   START_TS=$(date +%s 2>/dev/null || echo 0)
-  log_msg "Starting cloudflared (protocol=$PROTO, edge-ip-version=4)"
+  log_msg "Starting cloudflared (protocol=$PROTO, ha-connections=$HA_CONNS, edge-ip-version=4)"
 
-  "$BIN" tunnel --no-autoupdate --edge-ip-version 4 --protocol "$PROTO" run --token "$TOKEN" >>"$LOG_FILE" 2>&1 &
+  GOGC=75 "$BIN" tunnel \
+    --no-autoupdate \
+    --edge-ip-version 4 \
+    --protocol "$PROTO" \
+    --ha-connections "$HA_CONNS" \
+    --metrics-update-freq 60s \
+    --grace-period 10s \
+    --management-diagnostics=false \
+    run --token "$TOKEN" >>"$LOG_FILE" 2>&1 &
   CHILD_PID=$!
   wait "$CHILD_PID"
   RC=$?

@@ -186,6 +186,7 @@ jobs:
           FULL_VERSION="${{ steps.meta.outputs.full_version }}"
           STAGING="build/custom-magisk-staging"
           OUT_ZIP="dist/droidbridge-magisk-${FULL_VERSION}.zip"
+          OUT_ZIP_ABS="$GITHUB_WORKSPACE/$OUT_ZIP"
 
           rm -rf "$STAGING" dist
           mkdir -p "$STAGING" dist
@@ -195,11 +196,23 @@ jobs:
           chmod +x custom-overlay/inject-overlay.sh
           bash custom-overlay/inject-overlay.sh "$STAGING"
 
-          java tools/ReleaseTool.java module-zip "$STAGING" "$OUT_ZIP"
+          # Verify all scripts and text configs use LF-only line endings before packaging.
+          while IFS= read -r f; do
+            if LC_ALL=C grep -q $'\r' "$f"; then
+              echo "::error::CRLF line ending detected in $f"
+              exit 1
+            fi
+          done < <(find "$STAGING" -type f \( -name '*.sh' -o -name 'module.prop' -o -name 'resolv.conf' \))
+
+          # Pack with standard DEFLATED level-9 compression (cuts ZIP size >50% vs STORED bin/*).
+          (
+            cd "$STAGING"
+            LC_ALL=C find . -type f | sed 's|^\./||' | sort | zip -9 -X -@ "$OUT_ZIP_ABS"
+          )
           (cd dist && sha256sum "droidbridge-magisk-${FULL_VERSION}.zip" > SHA256SUMS.txt)
 
-          echo "=== Packaged ZIP contents ==="
-          unzip -l "$OUT_ZIP"
+          echo "=== Packaged ZIP contents (with compression) ==="
+          unzip -v "$OUT_ZIP"
           echo "=== Packaged module.prop ==="
           unzip -p "$OUT_ZIP" module.prop
           echo "=== Packaged system/etc/resolv.conf ==="
@@ -224,7 +237,7 @@ jobs:
           TAG="magisk-v${FULL_VERSION}"
           ZIP="dist/droidbridge-magisk-${FULL_VERSION}.zip"
           SUMS="dist/SHA256SUMS.txt"
-          NOTES="Custom DroidBridge ${FULL_VERSION} Magisk module built from \`custom/cf-tunnel\` (\`${GITHUB_SHA::7}\`) with:\n- Fixed personal APK signing certificate\n- Built-in static Go local DNS53 forwarder (\`bin/cf-dns53\`, UDP+TCP on \`127.0.0.1:53\` & \`[::1]:53\` -> \`223.5.5.5:53\` with 2.5s fallback to \`1.1.1.1:53\`)\n- Dual-fallback \`system/etc/resolv.conf\` (\`223.5.5.5\` / \`1.1.1.1\`) for Magic Mount / OverlayFS\n- Bundled latest \`cloudflared-linux-arm64\` + auto-start keep-alive daemon (no \`unshare\`/\`mount\`)\n- Bundled \`98-droidbridge-dns53-bypass.sh\` loopback DNS53 TPROXY bypass"
+          NOTES="Custom DroidBridge ${FULL_VERSION} Magisk module (Cloudflare-only slim & low-power build) built from \`custom/cf-tunnel\` (\`${GITHUB_SHA::7}\`) with:\n- Fixed personal APK signing certificate (seamless overwrite upgrade)\n- Slim packaging: removed unused \`droidbridge-tsnet\` (-17.7 MB on device) and enabled level-9 DEFLATED ZIP compression\n- Power & memory tuning: \`cloudflared\` runs with \`--ha-connections 2\`, \`--metrics-update-freq 60s\`, \`--grace-period 10s\`, \`--management-diagnostics=false\`, \`GOGC=75\`; \`cf-dns53\` capped with \`GOMEMLIMIT=4MiB GOGC=50\`; \`dns53-bypass\` Doze-friendly 300s interval + singleton guard\n- Built-in static Go local DNS53 forwarder (\`bin/cf-dns53\`, UDP+TCP on \`127.0.0.1:53\` & \`[::1]:53\` -> \`223.5.5.5:53\` with 2.5s fallback to \`1.1.1.1:53\`)\n- Dual-fallback \`system/etc/resolv.conf\` (\`223.5.5.5\` / \`1.1.1.1\`) for Magic Mount / OverlayFS"
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$ZIP" "$SUMS" --clobber

@@ -1,5 +1,8 @@
 #!/system/bin/sh
-# Keep local loopback :53 DNS relay (droidbridge-gemini-gw) at top of mangle chains, above BOX_LOCAL/TPROXY.
+# Keep local loopback :53 DNS relay at top of mangle chains, above BOX_LOCAL/TPROXY.
+# Tuned for low Doze wakeups: immediate boot checks (+5s, +20s), then every 300s (with singleton lock).
+PID_FILE="/data/adb/droidbridge/droidbridge/logs/dns53-bypass.pid"
+
 ensure_top() {
   bin="$1"; chain="$2"; shift 2
   # If rule is already at position 1, skip
@@ -26,15 +29,27 @@ if [ "$1" = "--now" ]; then
   exit 0
 fi
 
+mkdir -p /data/adb/droidbridge/droidbridge/logs 2>/dev/null
+if [ -f "$PID_FILE" ]; then
+  old_pid=$(cat "$PID_FILE" 2>/dev/null | tr -dc '0-9')
+  if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+    if grep -a -q "98-droidbridge-dns53-bypass" "/proc/$old_pid/cmdline" 2>/dev/null; then
+      exit 0
+    fi
+  fi
+fi
+
 (
+  printf '%s\n' "$$" >"$PID_FILE" 2>/dev/null
+  trap 'rm -f "$PID_FILE"; exit 0' INT TERM HUP
   until [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ]; do sleep 2; done
   sleep 5
   apply_rules
   sleep 20
   apply_rules
-  # Periodically keep bypass rules above BOX_LOCAL in case BoxProxy restarts later
+  # Periodically keep bypass rules above BOX_LOCAL without frequent Doze wakeups (300s).
   while true; do
-    sleep 60
+    sleep 300
     apply_rules
   done
 ) </dev/null >/dev/null 2>&1 &

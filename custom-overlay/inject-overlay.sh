@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Minimal-invasive custom overlay injector for DroidBridge Magisk module.
+# Minimal-invasive custom overlay injector for DroidBridge Magisk module (Cloudflare-only slim build).
 # Usage: bash custom-overlay/inject-overlay.sh [STAGING_DIR]
 #
 # Performs:
-#   (a) Downloads official latest cloudflared-linux-arm64 into <staging>/bin/cloudflared (0755)
-#   (b) Cross-compiles custom-overlay/dns53 into <staging>/bin/cf-dns53 (0755, static linux/arm64)
-#   (c) Copies system/etc/resolv.conf (0644), 98-droidbridge-dns53-bypass.sh, and cf-tunnel-daemon.sh
-#   (d) Injects permissions, /data/adb/service.d sync, and boot auto-start / cleanup hooks into
+#   (a) Removes unused built-in Tailscale helper (bin/droidbridge-tsnet) & upstream update.json
+#   (b) Downloads official latest cloudflared-linux-arm64 into <staging>/bin/cloudflared (0755)
+#   (c) Cross-compiles custom-overlay/dns53 into <staging>/bin/cf-dns53 (0755, static linux/arm64)
+#   (d) Copies system/etc/resolv.conf (0644), 98-droidbridge-dns53-bypass.sh, and cf-tunnel-daemon.sh
+#   (e) Injects permissions, /data/adb/service.d sync, and boot auto-start / cleanup hooks into
 #       customize.sh, service.sh (before exec), uninstall.sh, and module.prop.
 
 set -euo pipefail
@@ -14,7 +15,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STAGING_DIR="${1:-root-frontend/build/generated/magiskModule/stable}"
 CLOUDFLARED_URL="${CLOUDFLARED_URL:-https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64}"
-CUSTOM_SUFFIX="${CUSTOM_SUFFIX:-$(tr -d '\r\n[:space:]' < "$SCRIPT_DIR/VERSION" 2>/dev/null || echo "custom-r2")}"
+CUSTOM_SUFFIX="${CUSTOM_SUFFIX:-$(tr -d '\r\n[:space:]' < "$SCRIPT_DIR/VERSION" 2>/dev/null || echo "custom-r3")}"
 
 if [ ! -d "$STAGING_DIR" ] || [ ! -f "$STAGING_DIR/module.prop" ]; then
   echo "ERROR: Invalid Magisk staging directory: $STAGING_DIR" >&2
@@ -50,7 +51,17 @@ echo "==> Injecting custom overlay (${CUSTOM_SUFFIX}) into: $STAGING_DIR"
 mkdir -p "$STAGING_DIR/bin"
 
 # ---------------------------------------------------------------------------
-# (a) Obtain official latest cloudflared-linux-arm64 -> bin/cloudflared (0755)
+# (a) Strip unused embedded Tailscale helper (Cloudflare-only build) & upstream update.json
+# ---------------------------------------------------------------------------
+if [ -f "$STAGING_DIR/bin/droidbridge-tsnet" ]; then
+  TSNET_SIZE="$(wc -c < "$STAGING_DIR/bin/droidbridge-tsnet" | tr -d '[:space:]')"
+  rm -f "$STAGING_DIR/bin/droidbridge-tsnet"
+  echo "==> Removed unused bin/droidbridge-tsnet (saved ${TSNET_SIZE} bytes on device)"
+fi
+rm -f "$STAGING_DIR/update.json"
+
+# ---------------------------------------------------------------------------
+# (b) Obtain official latest cloudflared-linux-arm64 -> bin/cloudflared (0755)
 # ---------------------------------------------------------------------------
 CF_DEST="$STAGING_DIR/bin/cloudflared"
 
@@ -65,7 +76,7 @@ verify_arm64_elf "$CF_DEST" "cloudflared" 1048576
 chmod 0755 "$CF_DEST"
 
 # ---------------------------------------------------------------------------
-# (b) Build static Go local DNS53 forwarder -> bin/cf-dns53 (0755)
+# (c) Build static Go local DNS53 forwarder -> bin/cf-dns53 (0755)
 # ---------------------------------------------------------------------------
 DNS53_DEST="$STAGING_DIR/bin/cf-dns53"
 DNS53_DEST_ABS="$(cd "$(dirname "$DNS53_DEST")" && pwd)/$(basename "$DNS53_DEST")"
@@ -85,7 +96,7 @@ verify_arm64_elf "$DNS53_DEST" "cf-dns53" 524288
 chmod 0755 "$DNS53_DEST"
 
 # ---------------------------------------------------------------------------
-# (c) Bundle system/etc/resolv.conf, 98-droidbridge-dns53-bypass.sh & cf-tunnel-daemon.sh
+# (d) Bundle system/etc/resolv.conf, 98-droidbridge-dns53-bypass.sh & cf-tunnel-daemon.sh
 # ---------------------------------------------------------------------------
 mkdir -p "$STAGING_DIR/system/etc" "$STAGING_DIR/service.d" "$STAGING_DIR/scripts"
 
@@ -99,10 +110,14 @@ tr -d '\r' < "$SCRIPT_DIR/scripts/cf-tunnel-daemon.sh" > "$STAGING_DIR/scripts/c
 chmod 0755 "$STAGING_DIR/scripts/cf-tunnel-daemon.sh"
 
 # ---------------------------------------------------------------------------
-# (d) Inject install-time permissions & service.d sync into customize.sh
+# (e) Clean up tsnet set_perm & inject install-time permissions into customize.sh
 # ---------------------------------------------------------------------------
 CUSTOMIZE_SH="$STAGING_DIR/customize.sh"
 MARKER="# --- custom-overlay: cf-tunnel & dns53-bypass ---"
+
+TMP_CUSTOMIZE="$(mktemp)"
+awk '!/droidbridge-tsnet/ { print }' "$CUSTOMIZE_SH" > "$TMP_CUSTOMIZE"
+mv -f "$TMP_CUSTOMIZE" "$CUSTOMIZE_SH"
 
 if ! grep -qF "$MARKER" "$CUSTOMIZE_SH"; then
   cat >> "$CUSTOMIZE_SH" <<'EOF'
@@ -124,7 +139,7 @@ EOF
 fi
 
 # ---------------------------------------------------------------------------
-# (e) Inject boot-time sync & cf-tunnel-daemon launch into service.sh BEFORE exec
+# (f) Inject boot-time sync & cf-tunnel-daemon launch into service.sh BEFORE exec
 # ---------------------------------------------------------------------------
 SERVICE_SH="$STAGING_DIR/service.sh"
 if ! grep -qF "$MARKER" "$SERVICE_SH"; then
@@ -162,14 +177,17 @@ EOF
 fi
 
 # ---------------------------------------------------------------------------
-# (f) Inject cleanup into uninstall.sh so uninstall removes overlay & processes cleanly
+# (g) Inject cleanup into uninstall.sh so uninstall removes overlay & processes cleanly
 # ---------------------------------------------------------------------------
 UNINSTALL_SH="$STAGING_DIR/uninstall.sh"
 if [ -f "$UNINSTALL_SH" ] && ! grep -qF "$MARKER" "$UNINSTALL_SH"; then
   cat >> "$UNINSTALL_SH" <<'EOF'
 
 # --- custom-overlay: cf-tunnel & dns53-bypass ---
-for pidfile in /data/adb/droidbridge/droidbridge/logs/cf-tunnel-daemon.pid /data/adb/droidbridge/droidbridge/logs/cf-dns53.pid; do
+for pidfile in \
+    /data/adb/droidbridge/droidbridge/logs/cf-tunnel-daemon.pid \
+    /data/adb/droidbridge/droidbridge/logs/cf-dns53.pid \
+    /data/adb/droidbridge/droidbridge/logs/dns53-bypass.pid; do
     if [ -f "$pidfile" ]; then
         OVERLAY_PID=$(cat "$pidfile" 2>/dev/null)
         [ -n "$OVERLAY_PID" ] && kill "$OVERLAY_PID" 2>/dev/null || true
@@ -189,7 +207,7 @@ EOF
 fi
 
 # ---------------------------------------------------------------------------
-# (g) Mark module.prop as custom-r2 & strip upstream updateJson (keep versionCode!)
+# (h) Mark module.prop as custom-r3 & strip upstream updateJson (keep versionCode!)
 # ---------------------------------------------------------------------------
 MODULE_PROP="$STAGING_DIR/module.prop"
 TMP_PROP="$(mktemp)"
@@ -200,7 +218,7 @@ awk -v suffix="$CUSTOM_SUFFIX" '
     next
   }
   /^description=/ {
-    if ($0 !~ /CF Tunnel/) { print $0 " (+ CF Tunnel, cf-dns53 & DNS53 bypass)"; next }
+    if ($0 !~ /CF Tunnel/) { print $0 " (+ CF Tunnel slim, cf-dns53 & DNS53 bypass)"; next }
   }
   /^updateJson=/ {
     next
