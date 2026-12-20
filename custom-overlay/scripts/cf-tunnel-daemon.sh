@@ -238,7 +238,7 @@ while true; do
   START_TS=$(date +%s 2>/dev/null || echo 0)
   log_msg "Starting cloudflared (protocol=$PROTO, ha-connections=$HA_CONNS, edge-ip-version=4)"
 
-  GOGC=75 "$BIN" tunnel \
+  GOGC=75 TUNNEL_TOKEN="$TOKEN" "$BIN" tunnel \
     --no-autoupdate \
     --edge-ip-version 4 \
     --protocol "$PROTO" \
@@ -246,7 +246,7 @@ while true; do
     --metrics-update-freq 60s \
     --grace-period 10s \
     --management-diagnostics=false \
-    run --token "$TOKEN" >>"$LOG_FILE" 2>&1 &
+    run >>"$LOG_FILE" 2>&1 &
   CHILD_PID=$!
   wait "$CHILD_PID"
   RC=$?
