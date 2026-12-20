@@ -26,8 +26,12 @@ jobs:
         id: meta
         run: |
           VERSION=$(grep -E '^droidbridgeVersionName=' gradle.properties | cut -d= -f2 | tr -d '\r\n')
+          CUSTOM_SUFFIX=$(tr -d '\r\n[:space:]' < custom-overlay/VERSION)
+          FULL_VERSION="${VERSION}-${CUSTOM_SUFFIX}"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "Detected DroidBridge version: $VERSION"
+          echo "custom_suffix=$CUSTOM_SUFFIX" >> "$GITHUB_OUTPUT"
+          echo "full_version=$FULL_VERSION" >> "$GITHUB_OUTPUT"
+          echo "Detected DroidBridge custom version: $FULL_VERSION"
 
       - name: Validate signing secrets
         env:
@@ -57,6 +61,11 @@ jobs:
         with:
           go-version-file: go/tsnet-helper/go.mod
           cache-dependency-path: go/tsnet-helper/go.sum
+
+      - name: Test built-in Go DNS53 forwarder
+        run: |
+          cd custom-overlay/dns53
+          go test -v -race ./...
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -174,9 +183,9 @@ jobs:
 
       - name: Inject custom overlay and package Magisk ZIP
         run: |
-          VERSION="${{ steps.meta.outputs.version }}"
+          FULL_VERSION="${{ steps.meta.outputs.full_version }}"
           STAGING="build/custom-magisk-staging"
-          OUT_ZIP="dist/droidbridge-magisk-${VERSION}-custom.zip"
+          OUT_ZIP="dist/droidbridge-magisk-${FULL_VERSION}.zip"
 
           rm -rf "$STAGING" dist
           mkdir -p "$STAGING" dist
@@ -187,31 +196,35 @@ jobs:
           bash custom-overlay/inject-overlay.sh "$STAGING"
 
           java tools/ReleaseTool.java module-zip "$STAGING" "$OUT_ZIP"
-          (cd dist && sha256sum "droidbridge-magisk-${VERSION}-custom.zip" > SHA256SUMS.txt)
+          (cd dist && sha256sum "droidbridge-magisk-${FULL_VERSION}.zip" > SHA256SUMS.txt)
 
           echo "=== Packaged ZIP contents ==="
           unzip -l "$OUT_ZIP"
+          echo "=== Packaged module.prop ==="
+          unzip -p "$OUT_ZIP" module.prop
+          echo "=== Packaged system/etc/resolv.conf ==="
+          unzip -p "$OUT_ZIP" system/etc/resolv.conf
           echo "=== SHA256SUMS ==="
           cat dist/SHA256SUMS.txt
 
       - name: Upload Magisk ZIP artifact
         uses: actions/upload-artifact@v4
         with:
-          name: droidbridge-magisk-${{ steps.meta.outputs.version }}-custom
+          name: droidbridge-magisk-${{ steps.meta.outputs.full_version }}
           path: |
-            dist/droidbridge-magisk-${{ steps.meta.outputs.version }}-custom.zip
+            dist/droidbridge-magisk-${{ steps.meta.outputs.full_version }}.zip
             dist/SHA256SUMS.txt
           retention-days: 30
 
       - name: Publish / Update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ steps.meta.outputs.version }}
+          FULL_VERSION: ${{ steps.meta.outputs.full_version }}
         run: |
-          TAG="magisk-v${VERSION}-custom"
-          ZIP="dist/droidbridge-magisk-${VERSION}-custom.zip"
+          TAG="magisk-v${FULL_VERSION}"
+          ZIP="dist/droidbridge-magisk-${FULL_VERSION}.zip"
           SUMS="dist/SHA256SUMS.txt"
-          NOTES="Custom DroidBridge ${VERSION} Magisk module built from \`custom/cf-tunnel\` (\`${GITHUB_SHA::7}\`) with:\n- Fixed personal APK signing certificate\n- Bundled latest \`cloudflared-linux-arm64\` + auto-start keep-alive daemon\n- Bundled \`98-droidbridge-dns53-bypass.sh\` loopback DNS53 TPROXY bypass"
+          NOTES="Custom DroidBridge ${FULL_VERSION} Magisk module built from \`custom/cf-tunnel\` (\`${GITHUB_SHA::7}\`) with:\n- Fixed personal APK signing certificate\n- Built-in static Go local DNS53 forwarder (\`bin/cf-dns53\`, UDP+TCP on \`127.0.0.1:53\` & \`[::1]:53\` -> \`223.5.5.5:53\` with 2.5s fallback to \`1.1.1.1:53\`)\n- Dual-fallback \`system/etc/resolv.conf\` (\`223.5.5.5\` / \`1.1.1.1\`) for Magic Mount / OverlayFS\n- Bundled latest \`cloudflared-linux-arm64\` + auto-start keep-alive daemon (no \`unshare\`/\`mount\`)\n- Bundled \`98-droidbridge-dns53-bypass.sh\` loopback DNS53 TPROXY bypass"
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$ZIP" "$SUMS" --clobber
@@ -219,6 +232,6 @@ jobs:
           else
             gh release create "$TAG" "$ZIP" "$SUMS" \
               --target "$GITHUB_SHA" \
-              --title "DroidBridge Custom Magisk ${VERSION}" \
+              --title "DroidBridge Custom Magisk ${FULL_VERSION}" \
               --notes "$(printf "$NOTES")"
           fi

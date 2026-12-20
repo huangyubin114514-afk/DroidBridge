@@ -1,7 +1,8 @@
 #!/system/bin/sh
-# Boot auto-start & keep-alive daemon for Cloudflare Tunnel (custom overlay for DroidBridge).
-# Reads enabled / cf_tunnel_token / cf_protocol from /data/adb/droidbridge/droidbridge/gemini-bridge.json
-# and keeps /data/adb/modules/droidbridge/bin/cloudflared running with automatic reconnect.
+# Boot auto-start & keep-alive daemon for Cloudflare Tunnel + built-in cf-dns53 forwarder.
+# Reads enabled / cf_tunnel_token / cf_protocol from /data/adb/droidbridge/droidbridge/gemini-bridge.json,
+# ensures DNS53 bypass and /data/adb/modules/droidbridge/bin/cf-dns53 are running, and keeps
+# /data/adb/modules/droidbridge/bin/cloudflared running with automatic reconnect.
 
 MODDIR="/data/adb/modules/droidbridge"
 DATA_DIR="/data/adb/droidbridge/droidbridge"
@@ -10,6 +11,9 @@ LOG_DIR="$DATA_DIR/logs"
 LOG_FILE="$LOG_DIR/cloudflared.log"
 PID_FILE="$LOG_DIR/cf-tunnel-daemon.pid"
 BIN="$MODDIR/bin/cloudflared"
+DNS53_BIN="$MODDIR/bin/cf-dns53"
+DNS53_LOG="$LOG_DIR/cf-dns53.log"
+DNS53_PID_FILE="$LOG_DIR/cf-dns53.pid"
 DNS_BYPASS="/data/adb/service.d/98-droidbridge-dns53-bypass.sh"
 MAX_LOG_BYTES=2097152
 
@@ -19,11 +23,12 @@ log_msg() {
   printf '%s [cf-tunnel-daemon] %s\n' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo '0000-00-00 00:00:00')" "$1" >>"$LOG_FILE"
 }
 
-rotate_log_if_needed() {
-  [ -f "$LOG_FILE" ] || return 0
-  size=$(wc -c < "$LOG_FILE" 2>/dev/null | tr -dc '0-9')
+rotate_file_if_needed() {
+  target="$1"
+  [ -f "$target" ] || return 0
+  size=$(wc -c < "$target" 2>/dev/null | tr -dc '0-9')
   if [ -n "$size" ] && [ "$size" -ge "$MAX_LOG_BYTES" ]; then
-    mv -f "$LOG_FILE" "${LOG_FILE}.old" 2>/dev/null || : >"$LOG_FILE"
+    mv -f "$target" "${target}.old" 2>/dev/null || : >"$target"
   fi
 }
 
@@ -39,16 +44,112 @@ fi
 printf '%s\n' "$$" >"$PID_FILE"
 
 CHILD_PID=""
+DNS53_WATCHER_PID=""
+
+stop_dns53() {
+  if [ -n "$DNS53_WATCHER_PID" ] && kill -0 "$DNS53_WATCHER_PID" 2>/dev/null; then
+    kill "$DNS53_WATCHER_PID" 2>/dev/null
+  fi
+  DNS53_WATCHER_PID=""
+  if [ -f "$DNS53_PID_FILE" ]; then
+    dns_pid=$(cat "$DNS53_PID_FILE" 2>/dev/null | tr -dc '0-9')
+    if [ -n "$dns_pid" ] && kill -0 "$dns_pid" 2>/dev/null; then
+      kill "$dns_pid" 2>/dev/null
+      sleep 1
+      kill -9 "$dns_pid" 2>/dev/null
+    fi
+    rm -f "$DNS53_PID_FILE"
+  fi
+}
+
 cleanup() {
   if [ -n "$CHILD_PID" ] && kill -0 "$CHILD_PID" 2>/dev/null; then
     kill "$CHILD_PID" 2>/dev/null
     sleep 1
     kill -9 "$CHILD_PID" 2>/dev/null
   fi
+  stop_dns53
   rm -f "$PID_FILE"
   exit 0
 }
 trap cleanup INT TERM HUP
+
+# Ensure /data/adb/modules/droidbridge/bin/cf-dns53 is kept alive in background.
+ensure_dns53_watcher() {
+  if [ ! -x "$DNS53_BIN" ]; then
+    log_msg "cf-dns53 binary not executable at $DNS53_BIN; continuing without local DNS53 forwarder."
+    return 0
+  fi
+
+  if [ -n "$DNS53_WATCHER_PID" ] && kill -0 "$DNS53_WATCHER_PID" 2>/dev/null; then
+    return 0
+  fi
+
+  (
+    DNS_CHILD=""
+    dns_cleanup() {
+      if [ -n "$DNS_CHILD" ] && kill -0 "$DNS_CHILD" 2>/dev/null; then
+        kill "$DNS_CHILD" 2>/dev/null
+      fi
+      rm -f "$DNS53_PID_FILE"
+      exit 0
+    }
+    trap dns_cleanup INT TERM HUP
+
+    DNS_BACKOFF=3
+    while true; do
+      if [ -f "$MODDIR/disable" ] || [ -f "$MODDIR/remove" ]; then
+        dns_cleanup
+      fi
+
+      rotate_file_if_needed "$DNS53_LOG"
+
+      # Skip spawning if another cf-dns53 instance is already alive.
+      if [ -f "$DNS53_PID_FILE" ]; then
+        existing_pid=$(cat "$DNS53_PID_FILE" 2>/dev/null | tr -dc '0-9')
+        if [ -n "$existing_pid" ] && kill -0 "$existing_pid" 2>/dev/null; then
+          exe=$(readlink "/proc/$existing_pid/exe" 2>/dev/null)
+          case "$exe" in
+            "$DNS53_BIN")
+              sleep 10
+              continue
+              ;;
+          esac
+        fi
+      fi
+
+      START_DNS_TS=$(date +%s 2>/dev/null || echo 0)
+      "$DNS53_BIN" >>"$DNS53_LOG" 2>&1 &
+      DNS_CHILD=$!
+      printf '%s\n' "$DNS_CHILD" >"$DNS53_PID_FILE"
+      wait "$DNS_CHILD"
+      DNS_RC=$?
+      DNS_CHILD=""
+      rm -f "$DNS53_PID_FILE"
+
+      END_DNS_TS=$(date +%s 2>/dev/null || echo 0)
+      DNS_UPTIME=0
+      if [ "$END_DNS_TS" -ge "$START_DNS_TS" ] 2>/dev/null; then
+        DNS_UPTIME=$((END_DNS_TS - START_DNS_TS))
+      fi
+      if [ "$DNS_UPTIME" -ge 30 ]; then
+        DNS_BACKOFF=3
+      else
+        DNS_BACKOFF=$((DNS_BACKOFF + 3))
+        [ "$DNS_BACKOFF" -gt 15 ] && DNS_BACKOFF=15
+      fi
+
+      printf '%s [cf-dns53] exited with code %s after %ss; restarting in %ss.\n' \
+        "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo '0000-00-00 00:00:00')" \
+        "$DNS_RC" "$DNS_UPTIME" "$DNS_BACKOFF" >>"$DNS53_LOG"
+      sleep "$DNS_BACKOFF"
+    done
+  ) </dev/null >/dev/null 2>&1 &
+  DNS53_WATCHER_PID=$!
+  log_msg "Started cf-dns53 keep-alive watcher (pid=$DNS53_WATCHER_PID)"
+  # Give cf-dns53 a moment to bind 127.0.0.1:53 and [::1]:53 before cloudflared starts.
+  sleep 1
+}
 
 # Pure POSIX JSON extractors (no jq dependency on Android).
 # Flattening on , { } CR LF handles both minified and pretty-printed JSON and picks the first match.
@@ -83,7 +184,7 @@ while true; do
     cleanup
   fi
 
-  rotate_log_if_needed
+  rotate_file_if_needed "$LOG_FILE"
 
   if [ ! -x "$BIN" ]; then
     log_msg "cloudflared binary not executable at $BIN; retrying in 30s."
@@ -101,6 +202,7 @@ while true; do
     true|TRUE|1)
       ;;
     *)
+      stop_dns53
       sleep 15
       continue
       ;;
@@ -118,10 +220,13 @@ while true; do
     PROTO="http2"
   fi
 
-  # Ensure DNS53 bypass rule is active above BOX_LOCAL/TPROXY before cloudflared resolves argotunnel.com.
+  # 1. Ensure DNS53 bypass rule is active above BOX_LOCAL/TPROXY.
   if [ -f "$DNS_BYPASS" ]; then
     sh "$DNS_BYPASS" --now >/dev/null 2>&1 || true
   fi
+
+  # 2. Ensure built-in static Go local DNS53 forwarder (127.0.0.1:53 & [::1]:53) is running.
+  ensure_dns53_watcher
 
   START_TS=$(date +%s 2>/dev/null || echo 0)
   log_msg "Starting cloudflared (protocol=$PROTO, edge-ip-version=4)"

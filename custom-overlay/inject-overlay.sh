@@ -4,8 +4,9 @@
 #
 # Performs:
 #   (a) Downloads official latest cloudflared-linux-arm64 into <staging>/bin/cloudflared (0755)
-#   (b) Copies 98-droidbridge-dns53-bypass.sh and cf-tunnel-daemon.sh into the staged module
-#   (c) Injects permissions, /data/adb/service.d sync, and boot auto-start hooks into
+#   (b) Cross-compiles custom-overlay/dns53 into <staging>/bin/cf-dns53 (0755, static linux/arm64)
+#   (c) Copies system/etc/resolv.conf (0644), 98-droidbridge-dns53-bypass.sh, and cf-tunnel-daemon.sh
+#   (d) Injects permissions, /data/adb/service.d sync, and boot auto-start / cleanup hooks into
 #       customize.sh, service.sh (before exec), uninstall.sh, and module.prop.
 
 set -euo pipefail
@@ -13,18 +14,44 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STAGING_DIR="${1:-root-frontend/build/generated/magiskModule/stable}"
 CLOUDFLARED_URL="${CLOUDFLARED_URL:-https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64}"
+CUSTOM_SUFFIX="${CUSTOM_SUFFIX:-$(tr -d '\r\n[:space:]' < "$SCRIPT_DIR/VERSION" 2>/dev/null || echo "custom-r2")}"
 
 if [ ! -d "$STAGING_DIR" ] || [ ! -f "$STAGING_DIR/module.prop" ]; then
   echo "ERROR: Invalid Magisk staging directory: $STAGING_DIR" >&2
   exit 1
 fi
 
-echo "==> Injecting custom overlay into: $STAGING_DIR"
+verify_arm64_elf() {
+  local bin_path="$1"
+  local label="$2"
+  local min_bytes="$3"
+  local size
+  size="$(wc -c < "$bin_path" | tr -d '[:space:]')"
+  if [ "$size" -lt "$min_bytes" ]; then
+    echo "ERROR: ${label} is unexpectedly small (${size} bytes)" >&2
+    exit 1
+  fi
+  local elf_header
+  elf_header="$(od -An -tx1 -N20 "$bin_path" | tr -d ' \n')"
+  # Bytes 0..5: 7f 45 4c 46 02 01 (64-bit LE ELF); Bytes 18..19: b7 00 (EM_AARCH64 = 183)
+  case "$elf_header" in
+    7f454c460201*b700)
+      echo "==> Verified ${label} ARM64 ELF (${size} bytes)"
+      ;;
+    *)
+      echo "ERROR: ${label} is not a valid ARM64 ELF binary (header: $elf_header)" >&2
+      exit 1
+      ;;
+  esac
+}
+
+echo "==> Injecting custom overlay (${CUSTOM_SUFFIX}) into: $STAGING_DIR"
+
+mkdir -p "$STAGING_DIR/bin"
 
 # ---------------------------------------------------------------------------
 # (a) Obtain official latest cloudflared-linux-arm64 -> bin/cloudflared (0755)
 # ---------------------------------------------------------------------------
-mkdir -p "$STAGING_DIR/bin"
 CF_DEST="$STAGING_DIR/bin/cloudflared"
 
 if [ -n "${CLOUDFLARED_BIN:-}" ] && [ -f "$CLOUDFLARED_BIN" ]; then
@@ -34,31 +61,36 @@ else
   echo "==> Downloading latest cloudflared-linux-arm64 from $CLOUDFLARED_URL"
   curl -fL --retry 3 --retry-delay 2 -o "$CF_DEST" "$CLOUDFLARED_URL"
 fi
-
-# Verify the binary is a valid 64-bit little-endian ARM64 ELF executable (> 1 MB).
-CF_SIZE="$(wc -c < "$CF_DEST" | tr -d '[:space:]')"
-if [ "$CF_SIZE" -lt 1048576 ]; then
-  echo "ERROR: Downloaded cloudflared is unexpectedly small (${CF_SIZE} bytes)" >&2
-  exit 1
-fi
-
-ELF_HEADER="$(od -An -tx1 -N20 "$CF_DEST" | tr -d ' \n')"
-# Bytes 0..5: 7f 45 4c 46 02 01 (64-bit LE ELF); Bytes 18..19: b7 00 (EM_AARCH64 = 183)
-case "$ELF_HEADER" in
-  7f454c460201*b700)
-    echo "==> Verified cloudflared ARM64 ELF (${CF_SIZE} bytes)"
-    ;;
-  *)
-    echo "ERROR: cloudflared is not a valid ARM64 ELF binary (header: $ELF_HEADER)" >&2
-    exit 1
-    ;;
-esac
+verify_arm64_elf "$CF_DEST" "cloudflared" 1048576
 chmod 0755 "$CF_DEST"
 
 # ---------------------------------------------------------------------------
-# (b) Bundle 98-droidbridge-dns53-bypass.sh and cf-tunnel-daemon.sh (LF-only)
+# (b) Build static Go local DNS53 forwarder -> bin/cf-dns53 (0755)
 # ---------------------------------------------------------------------------
-mkdir -p "$STAGING_DIR/service.d" "$STAGING_DIR/scripts"
+DNS53_DEST="$STAGING_DIR/bin/cf-dns53"
+DNS53_DEST_ABS="$(cd "$(dirname "$DNS53_DEST")" && pwd)/$(basename "$DNS53_DEST")"
+
+if [ -n "${CF_DNS53_BIN:-}" ] && [ -f "$CF_DNS53_BIN" ]; then
+  echo "==> Using pre-supplied cf-dns53 binary: $CF_DNS53_BIN"
+  cp -f "$CF_DNS53_BIN" "$DNS53_DEST"
+else
+  echo "==> Building static linux/arm64 cf-dns53 from custom-overlay/dns53"
+  (
+    cd "$SCRIPT_DIR/dns53"
+    CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
+      go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o "$DNS53_DEST_ABS" .
+  )
+fi
+verify_arm64_elf "$DNS53_DEST" "cf-dns53" 524288
+chmod 0755 "$DNS53_DEST"
+
+# ---------------------------------------------------------------------------
+# (c) Bundle system/etc/resolv.conf, 98-droidbridge-dns53-bypass.sh & cf-tunnel-daemon.sh
+# ---------------------------------------------------------------------------
+mkdir -p "$STAGING_DIR/system/etc" "$STAGING_DIR/service.d" "$STAGING_DIR/scripts"
+
+tr -d '\r' < "$SCRIPT_DIR/system/etc/resolv.conf" > "$STAGING_DIR/system/etc/resolv.conf"
+chmod 0644 "$STAGING_DIR/system/etc/resolv.conf"
 
 tr -d '\r' < "$SCRIPT_DIR/service.d/98-droidbridge-dns53-bypass.sh" > "$STAGING_DIR/service.d/98-droidbridge-dns53-bypass.sh"
 chmod 0755 "$STAGING_DIR/service.d/98-droidbridge-dns53-bypass.sh"
@@ -67,7 +99,7 @@ tr -d '\r' < "$SCRIPT_DIR/scripts/cf-tunnel-daemon.sh" > "$STAGING_DIR/scripts/c
 chmod 0755 "$STAGING_DIR/scripts/cf-tunnel-daemon.sh"
 
 # ---------------------------------------------------------------------------
-# (c) Inject install-time permissions & service.d sync into customize.sh
+# (d) Inject install-time permissions & service.d sync into customize.sh
 # ---------------------------------------------------------------------------
 CUSTOMIZE_SH="$STAGING_DIR/customize.sh"
 MARKER="# --- custom-overlay: cf-tunnel & dns53-bypass ---"
@@ -77,10 +109,12 @@ if ! grep -qF "$MARKER" "$CUSTOMIZE_SH"; then
 
 # --- custom-overlay: cf-tunnel & dns53-bypass ---
 set_perm "$MODPATH/bin/cloudflared" 0 0 0755
+set_perm "$MODPATH/bin/cf-dns53" 0 0 0755
 set_perm "$MODPATH/scripts/cf-tunnel-daemon.sh" 0 0 0755
 set_perm "$MODPATH/service.d/98-droidbridge-dns53-bypass.sh" 0 0 0755
+set_perm "$MODPATH/system/etc/resolv.conf" 0 0 0644
 
-ui_print "- Installing custom Cloudflare Tunnel & DNS53 bypass overlay"
+ui_print "- Installing custom Cloudflare Tunnel, cf-dns53 & DNS53 bypass overlay"
 mkdir -p /data/adb/service.d
 cp -f "$MODPATH/service.d/98-droidbridge-dns53-bypass.sh" /data/adb/service.d/98-droidbridge-dns53-bypass.sh
 set_perm /data/adb/service.d/98-droidbridge-dns53-bypass.sh 0 0 0755
@@ -90,7 +124,7 @@ EOF
 fi
 
 # ---------------------------------------------------------------------------
-# (d) Inject boot-time sync & cf-tunnel-daemon launch into service.sh BEFORE exec
+# (e) Inject boot-time sync & cf-tunnel-daemon launch into service.sh BEFORE exec
 # ---------------------------------------------------------------------------
 SERVICE_SH="$STAGING_DIR/service.sh"
 if ! grep -qF "$MARKER" "$SERVICE_SH"; then
@@ -128,21 +162,24 @@ EOF
 fi
 
 # ---------------------------------------------------------------------------
-# (e) Inject cleanup into uninstall.sh so uninstall removes overlay cleanly
+# (f) Inject cleanup into uninstall.sh so uninstall removes overlay & processes cleanly
 # ---------------------------------------------------------------------------
 UNINSTALL_SH="$STAGING_DIR/uninstall.sh"
 if [ -f "$UNINSTALL_SH" ] && ! grep -qF "$MARKER" "$UNINSTALL_SH"; then
   cat >> "$UNINSTALL_SH" <<'EOF'
 
 # --- custom-overlay: cf-tunnel & dns53-bypass ---
-if [ -f /data/adb/droidbridge/droidbridge/logs/cf-tunnel-daemon.pid ]; then
-    CF_DAEMON_PID=$(cat /data/adb/droidbridge/droidbridge/logs/cf-tunnel-daemon.pid 2>/dev/null)
-    [ -n "$CF_DAEMON_PID" ] && kill "$CF_DAEMON_PID" 2>/dev/null || true
-fi
-for pid in $(pidof cloudflared 2>/dev/null); do
+for pidfile in /data/adb/droidbridge/droidbridge/logs/cf-tunnel-daemon.pid /data/adb/droidbridge/droidbridge/logs/cf-dns53.pid; do
+    if [ -f "$pidfile" ]; then
+        OVERLAY_PID=$(cat "$pidfile" 2>/dev/null)
+        [ -n "$OVERLAY_PID" ] && kill "$OVERLAY_PID" 2>/dev/null || true
+        rm -f "$pidfile"
+    fi
+done
+for pid in $(pidof cloudflared cf-dns53 2>/dev/null); do
     exe=$(readlink "/proc/$pid/exe" 2>/dev/null)
     case "$exe" in
-        "$MODDIR/bin/cloudflared") kill "$pid" 2>/dev/null || true ;;
+        "$MODDIR/bin/cloudflared"|"$MODDIR/bin/cf-dns53") kill "$pid" 2>/dev/null || true ;;
     esac
 done
 rm -f /data/adb/service.d/98-droidbridge-dns53-bypass.sh
@@ -152,16 +189,18 @@ EOF
 fi
 
 # ---------------------------------------------------------------------------
-# (f) Mark module.prop as custom & strip upstream updateJson (keep versionCode!)
+# (g) Mark module.prop as custom-r2 & strip upstream updateJson (keep versionCode!)
 # ---------------------------------------------------------------------------
 MODULE_PROP="$STAGING_DIR/module.prop"
 TMP_PROP="$(mktemp)"
-awk '
+awk -v suffix="$CUSTOM_SUFFIX" '
   /^version=/ {
-    if ($0 !~ /-custom$/) { print $0 "-custom"; next }
+    sub(/-custom[^[:space:]]*$/, "", $0)
+    print $0 "-" suffix
+    next
   }
   /^description=/ {
-    if ($0 !~ /CF Tunnel/) { print $0 " (+ CF Tunnel & DNS53 bypass)"; next }
+    if ($0 !~ /CF Tunnel/) { print $0 " (+ CF Tunnel, cf-dns53 & DNS53 bypass)"; next }
   }
   /^updateJson=/ {
     next
@@ -170,10 +209,10 @@ awk '
 ' "$MODULE_PROP" > "$TMP_PROP"
 mv -f "$TMP_PROP" "$MODULE_PROP"
 
-# Guarantee pure LF endings for every shell script and module.prop (required by Android & ReleaseTool).
-find "$STAGING_DIR" -type f \( -name '*.sh' -o -name 'module.prop' \) | while IFS= read -r f; do
+# Guarantee pure LF endings for every shell script, module.prop, and resolv.conf.
+find "$STAGING_DIR" -type f \( -name '*.sh' -o -name 'module.prop' -o -name 'resolv.conf' \) | while IFS= read -r f; do
   tr -d '\r' < "$f" > "${f}.lf"
   mv -f "${f}.lf" "$f"
 done
 
-echo "==> Custom overlay injection completed successfully."
+echo "==> Custom overlay (${CUSTOM_SUFFIX}) injection completed successfully."
