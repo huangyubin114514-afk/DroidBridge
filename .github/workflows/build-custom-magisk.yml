@@ -1,0 +1,222 @@
+name: Build Custom DroidBridge Magisk Module
+
+on:
+  push:
+    branches:
+      - 'custom/cf-tunnel'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: custom-magisk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-magisk:
+    name: Build Signed Custom Magisk ZIP
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read product version
+        id: meta
+        run: |
+          VERSION=$(grep -E '^droidbridgeVersionName=' gradle.properties | cut -d= -f2 | tr -d '\r\n')
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Detected DroidBridge version: $VERSION"
+
+      - name: Validate signing secrets
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_KEYSTORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          missing=0
+          for var in SIGNING_KEYSTORE_BASE64 SIGNING_KEYSTORE_PASSWORD SIGNING_KEY_ALIAS SIGNING_KEY_PASSWORD; do
+            if [ -z "${!var}" ]; then
+              echo "::error::Missing required GitHub Actions secret: $var"
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go/tsnet-helper/go.mod
+          cache-dependency-path: go/tsnet-helper/go.sum
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.0
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo registry & git
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-ndk
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-1.98.0-ndk4.1.2-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-1.98.0-ndk4.1.2-
+
+      - name: Install cargo-ndk 4.1.2
+        run: |
+          if ! command -v cargo-ndk >/dev/null 2>&1 || ! cargo ndk --version | grep -q '4.1.2'; then
+            cargo install cargo-ndk --version 4.1.2 --locked --force
+          fi
+          cargo ndk --version
+
+      - name: Install Android SDK platforms (33-37), Build Tools 36.0.0 & NDK 29
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-33" \
+            "platforms;android-34" \
+            "platforms;android-35" \
+            "platforms;android-36" \
+            "platforms;android-37" \
+            "build-tools;36.0.0" \
+            "ndk;29.0.14206865"
+          chmod +x "$SDK_ROOT/build-tools/36.0.0/d8" "$SDK_ROOT/build-tools/36.0.0/apksigner"
+          # Upstream root-frontend/build.gradle.kts invokes d8.bat on Windows; symlink on Linux
+          # to keep upstream Gradle scripts untouched.
+          ln -sf "$SDK_ROOT/build-tools/36.0.0/d8" "$SDK_ROOT/build-tools/36.0.0/d8.bat"
+          printf 'sdk.dir=%s\n' "$SDK_ROOT" > local.properties
+
+      - name: Cache static libpcap (android-arm64)
+        id: cache-libpcap
+        uses: actions/cache@v4
+        with:
+          path: build/i0-cache/libpcap-1.10.6-android-arm64
+          key: libpcap-1.10.6-android-arm64-ndk29-${{ hashFiles('tools/patches/libpcap-1.10.6-host-null-device.patch') }}
+
+      - name: Build static libpcap for Android arm64-v8a
+        if: steps.cache-libpcap.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends flex bison ninja-build cmake
+          mkdir -p build/i0-cache
+          curl -fL --retry 3 -o build/i0-cache/libpcap-1.10.6.tar.gz \
+            https://www.tcpdump.org/release/libpcap-1.10.6.tar.gz
+          echo "872dd11337fe1ab02ad9d4fee047c9da244d695c6ddf34e2ebb733efd4ed8aa9  build/i0-cache/libpcap-1.10.6.tar.gz" | sha256sum -c -
+          rm -rf build/i0-cache/libpcap-1.10.6 build/i0-cache/libpcap-1.10.6-android-arm64
+          tar -xzf build/i0-cache/libpcap-1.10.6.tar.gz -C build/i0-cache
+          (
+            cd build/i0-cache/libpcap-1.10.6
+            git apply "$GITHUB_WORKSPACE/tools/patches/libpcap-1.10.6-host-null-device.patch"
+          )
+          cmake -S build/i0-cache/libpcap-1.10.6 \
+            -B build/i0-cache/libpcap-1.10.6-android-arm64 \
+            -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/29.0.14206865/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-30 \
+            -DBUILD_SHARED_LIBS=OFF
+          cmake --build build/i0-cache/libpcap-1.10.6-android-arm64 --target pcap_static
+          test -f build/i0-cache/libpcap-1.10.6-android-arm64/libpcap.a
+
+      - name: Build root-frontend release APK and stage stable Magisk module
+        run: |
+          chmod +x gradlew
+          ./gradlew :root-frontend:assembleRelease :root-frontend:stageStableMagiskModule \
+            --dependency-verification=lenient \
+            --console=plain \
+            --no-daemon
+
+      - name: Sign root-frontend APK with fixed keystore
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_KEYSTORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          KEYSTORE_PATH="${RUNNER_TEMP}/droidbridge-custom.jks"
+          SIGNED_APK="${RUNNER_TEMP}/frontend.apk"
+          trap 'rm -f "$KEYSTORE_PATH"' EXIT
+
+          printf '%s' "$SIGNING_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE_PATH"
+
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign \
+            --ks "$KEYSTORE_PATH" \
+            --ks-key-alias "$SIGNING_KEY_ALIAS" \
+            --ks-pass "env:SIGNING_KEYSTORE_PASSWORD" \
+            --key-pass "env:SIGNING_KEY_PASSWORD" \
+            --v1-signing-enabled false \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --v4-signing-enabled false \
+            --out "$SIGNED_APK" \
+            root-frontend/build/outputs/apk/release/root-frontend-release-unsigned.apk
+
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$SIGNED_APK"
+
+      - name: Inject custom overlay and package Magisk ZIP
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          STAGING="build/custom-magisk-staging"
+          OUT_ZIP="dist/droidbridge-magisk-${VERSION}-custom.zip"
+
+          rm -rf "$STAGING" dist
+          mkdir -p "$STAGING" dist
+          cp -a root-frontend/build/generated/magiskModule/stable/. "$STAGING/"
+          cp -f "${RUNNER_TEMP}/frontend.apk" "$STAGING/frontend.apk"
+
+          chmod +x custom-overlay/inject-overlay.sh
+          bash custom-overlay/inject-overlay.sh "$STAGING"
+
+          java tools/ReleaseTool.java module-zip "$STAGING" "$OUT_ZIP"
+          (cd dist && sha256sum "droidbridge-magisk-${VERSION}-custom.zip" > SHA256SUMS.txt)
+
+          echo "=== Packaged ZIP contents ==="
+          unzip -l "$OUT_ZIP"
+          echo "=== SHA256SUMS ==="
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload Magisk ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: droidbridge-magisk-${{ steps.meta.outputs.version }}-custom
+          path: |
+            dist/droidbridge-magisk-${{ steps.meta.outputs.version }}-custom.zip
+            dist/SHA256SUMS.txt
+          retention-days: 30
+
+      - name: Publish / Update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          TAG="magisk-v${VERSION}-custom"
+          ZIP="dist/droidbridge-magisk-${VERSION}-custom.zip"
+          SUMS="dist/SHA256SUMS.txt"
+          NOTES="Custom DroidBridge ${VERSION} Magisk module built from \`custom/cf-tunnel\` (\`${GITHUB_SHA::7}\`) with:\n- Fixed personal APK signing certificate\n- Bundled latest \`cloudflared-linux-arm64\` + auto-start keep-alive daemon\n- Bundled \`98-droidbridge-dns53-bypass.sh\` loopback DNS53 TPROXY bypass"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ZIP" "$SUMS" --clobber
+            gh release edit "$TAG" --notes "$(printf "$NOTES")"
+          else
+            gh release create "$TAG" "$ZIP" "$SUMS" \
+              --target "$GITHUB_SHA" \
+              --title "DroidBridge Custom Magisk ${VERSION}" \
+              --notes "$(printf "$NOTES")"
+          fi
