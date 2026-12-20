@@ -98,12 +98,11 @@ jobs:
             "build-tools;36.0.0" \
             "ndk;29.0.14206865"
           if [ -d "$SDK_ROOT/platforms/android-37.0" ] && [ ! -e "$SDK_ROOT/platforms/android-37" ]; then
-            ln -s "$SDK_ROOT/platforms/android-37.0" "$SDK_ROOT/platforms/android-37"
+            sudo ln -s "$SDK_ROOT/platforms/android-37.0" "$SDK_ROOT/platforms/android-37"
           fi
-          chmod +x "$SDK_ROOT/build-tools/36.0.0/d8" "$SDK_ROOT/build-tools/36.0.0/apksigner"
           # Upstream root-frontend/build.gradle.kts invokes d8.bat on Windows; symlink on Linux
           # to keep upstream Gradle scripts untouched.
-          ln -sf "$SDK_ROOT/build-tools/36.0.0/d8" "$SDK_ROOT/build-tools/36.0.0/d8.bat"
+          sudo ln -sf "$SDK_ROOT/build-tools/36.0.0/d8" "$SDK_ROOT/build-tools/36.0.0/d8.bat"
           printf 'sdk.dir=%s\n' "$SDK_ROOT" > local.properties
 
       - name: Cache static libpcap (android-arm64)
